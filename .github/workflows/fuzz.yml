@@ -1,7 +1,8 @@
 # Runs each fuzz target for 20 minutes every night. The invariant is the same
 # for all three: any input returns, without a panic, a timeout or a memory
-# blow-up. Fuzzing goes on after a finding; each input kept is replayed to
-# print why, and uploaded.
+# blow-up. The transforms and rules targets go on after a finding, the request
+# target stops at its first; each input kept is replayed to print why, and
+# uploaded.
 # Informational: a probabilistic run is not a merge gate; CI builds the targets
 # on every pull request. A pull request that changes the targets or this file
 # runs each target for one minute, so a change is exercised before it is
@@ -75,12 +76,17 @@ jobs:
         run: |
           seeds=()
           [ -d "seeds/$TARGET" ] && seeds=("seeds/$TARGET")
+          # Fork mode keeps fuzzing after a finding, but each fork job is a new
+          # process: the request target would compile the CRS again in every
+          # one, so it runs in a single process and stops at its first finding.
+          fork=(-fork=2 -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1)
+          [ "$TARGET" = request ] && fork=()
           # The prebuilt cargo-fuzz is a musl binary and defaults to its own
           # target, which ASan does not support.
           cargo "+$NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu \
             "$TARGET" "corpus/$TARGET" "${seeds[@]}" -- \
             -max_total_time="$SECONDS_TO_RUN" -timeout=10 -rss_limit_mb=2048 \
-            -fork=2 -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1
+            "${fork[@]}"
 
       - name: Upload findings
         if: always()
