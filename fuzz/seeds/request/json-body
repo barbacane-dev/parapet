@@ -1,0 +1,5 @@
+POST /api/orders
+Host: example.test
+Content-Type: application/json
+
+{"item":"<script>alert(1)</script>","qty":[1,2,{"n":null}],"note":"../../etc/passwd"}

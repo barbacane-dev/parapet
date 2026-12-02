@@ -1,0 +1,6 @@
+GET /search?q=1%27%20OR%20%271%27=%271&page=2
+Host: example.test
+User-Agent: Mozilla/5.0
+Accept: text/html
+Cookie: session=abc; theme=dark
+

