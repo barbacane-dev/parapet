@@ -73,7 +73,8 @@ To run one locally (nightly toolchain and `cargo install cargo-fuzz`):
 ```bash
 curl -sL https://github.com/coreruleset/coreruleset/archive/refs/tags/v4.9.0.tar.gz | tar xz
 export PARAPET_FUZZ_CRS=$PWD/coreruleset-4.9.0/rules
-cd fuzz && cargo +nightly fuzz run request corpus/request seeds/request
+cd fuzz && mkdir -p corpus/request
+cargo +nightly fuzz run request corpus/request seeds/request
 ```
 
 When a finding is fixed, add its input to `fuzz/seeds/<target>/` so every run
