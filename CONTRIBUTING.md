@@ -51,3 +51,31 @@ cargo test --workspace
 ## Conformance
 
 See [`crates/parapet-conformance/README.md`](crates/parapet-conformance/README.md).
+
+## Fuzzing
+
+`fuzz/` holds three cargo-fuzz targets. Each must return on any input, without
+a panic, a timeout or a memory blow-up:
+
+- `request`: a request and its response through the Core Rule Set at paranoia
+  level 4, every phase. The input format is described in
+  `fuzz/fuzz_targets/request.rs`; `fuzz/seeds/request` holds examples.
+- `transforms`: every transformation on arbitrary bytes.
+- `rules`: arbitrary SecLang through the parser and the compiler, then one
+  request through what compiled.
+
+CI builds the targets on every pull request. The Fuzz workflow runs each for
+20 minutes every night, and for one minute on a pull request that changes
+`fuzz/`.
+
+To run one locally (nightly toolchain and `cargo install cargo-fuzz`):
+
+```bash
+curl -sL https://github.com/coreruleset/coreruleset/archive/refs/tags/v4.9.0.tar.gz | tar xz
+export PARAPET_FUZZ_CRS=$PWD/coreruleset-4.9.0/rules
+cd fuzz && mkdir -p corpus/request
+cargo +nightly fuzz run request corpus/request seeds/request
+```
+
+When a finding is fixed, add its input to `fuzz/seeds/<target>/` so every run
+replays it.

@@ -1,0 +1,41 @@
+# Fuzz targets for Parapet, built with cargo-fuzz. The empty `[workspace]`
+# table keeps this crate out of the parent workspace, so `cargo build` and
+# `cargo test` at the root never need a nightly toolchain.
+#
+# Run: see "Fuzzing" in CONTRIBUTING.md.
+
+[package]
+name = "parapet-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+barbacane-waf = { path = "../crates/parapet" }
+
+[[bin]]
+name = "request"
+path = "fuzz_targets/request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transforms"
+path = "fuzz_targets/transforms.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
+test = false
+doc = false
+bench = false

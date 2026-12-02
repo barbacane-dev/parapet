@@ -1,0 +1,9 @@
+GET /report
+Host: example.test
+
+
+<<<
+200
+Content-Type: text/html
+
+<html>root:x:0:0:root:/root:/bin/bash Warning: mysql_fetch_array() expects parameter</html>

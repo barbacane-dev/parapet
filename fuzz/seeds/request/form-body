@@ -1,0 +1,5 @@
+POST /login
+Host: example.test
+Content-Type: application/x-www-form-urlencoded
+
+user=admin%27--&pass=x%00y&next=%2e%2e%2f%2e%2e%2fetc

@@ -1,0 +1,151 @@
+# Runs each fuzz target for 20 minutes every night. The invariant is the same
+# for all three: any input returns, without a panic, a timeout or a memory
+# blow-up. The transforms and rules targets go on after a finding, the request
+# target stops at its first; each input kept is replayed to print why, and
+# uploaded.
+# Informational: a probabilistic run is not a merge gate; CI builds the targets
+# on every pull request. A pull request that changes the targets or this file
+# runs each target for one minute, so a change is exercised before it is
+# relied on.
+name: Fuzz
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - fuzz/**
+      - .github/workflows/fuzz.yml
+
+permissions:
+  contents: read
+
+env:
+  CRS_VERSION: 4.9.0
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [request, transforms, rules]
+    env:
+      # cargo-fuzz needs nightly; `cargo +NIGHTLY` overrides rust-toolchain.toml.
+      NIGHTLY: nightly-2026-11-13
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: ${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz@0.13.2
+
+      - name: Fetch CRS ${{ env.CRS_VERSION }}
+        run: |
+          curl -sL "https://github.com/coreruleset/coreruleset/archive/refs/tags/v${CRS_VERSION}.tar.gz" \
+            | tar xz
+          echo "PARAPET_FUZZ_CRS=$PWD/coreruleset-${CRS_VERSION}/rules" >> "$GITHUB_ENV"
+
+      # The rules target starts from the CRS, one directive block per file;
+      # the request target from fuzz/seeds/request.
+      - name: Seed the corpus
+        run: |
+          mkdir -p "fuzz/corpus/$TARGET"
+          if [ "$TARGET" = rules ]; then
+            cat "$PARAPET_FUZZ_CRS"/*.conf \
+              | awk -v dir="fuzz/corpus/$TARGET" -v RS= -v ORS= \
+                  '{ f = sprintf("%s/crs-%05d", dir, NR); print $0 "\n" > f; close(f) }'
+          fi
+
+      - name: Fuzz
+        working-directory: fuzz
+        env:
+          SECONDS_TO_RUN: ${{ github.event_name == 'pull_request' && '60' || '1200' }}
+        run: |
+          seeds=()
+          [ -d "seeds/$TARGET" ] && seeds=("seeds/$TARGET")
+          # Fork mode keeps fuzzing after a finding, but each fork job is a new
+          # process: the request target would compile the CRS again in every
+          # one, so it runs in a single process and stops at its first finding.
+          fork=(-fork=2 -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1)
+          [ "$TARGET" = request ] && fork=()
+          # The prebuilt cargo-fuzz is a musl binary and defaults to its own
+          # target, which ASan does not support.
+          cargo "+$NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu \
+            "$TARGET" "corpus/$TARGET" "${seeds[@]}" -- \
+            -max_total_time="$SECONDS_TO_RUN" -timeout=10 -rss_limit_mb=2048 \
+            "${fork[@]}"
+
+      - name: Upload findings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}-findings
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+      - name: Report findings
+        if: always()
+        working-directory: fuzz
+        run: |
+          shopt -s nullglob
+          findings=("artifacts/$TARGET"/*)
+          if [ ${#findings[@]} -eq 0 ]; then
+            echo "No findings."
+            exit 0
+          fi
+          binary="target/x86_64-unknown-linux-gnu/release/$TARGET"
+          for finding in "${findings[@]}"; do
+            # A panic prints its location, then its message on the next line.
+            message=$("$binary" -timeout=10 -rss_limit_mb=2048 "$finding" 2>&1 | awk '
+              /panicked at / { sub(/.*panicked at /, ""); location = $0; getline text
+                               print location " " substr(text, 1, 160); found = 1; exit }
+              /ERROR: libFuzzer: / { match($0, /ERROR: libFuzzer: [a-z-]+/)
+                                     print substr($0, RSTART, RLENGTH); found = 1; exit }
+              END { if (!found) print "no message" }')
+            printf '%s\t%s\n' "$finding" "$message"
+          done | sort -t$'\t' -k2 | awk -F'\t' '{ count[$2]++; if (!($2 in sample)) sample[$2] = $1 }
+              END { for (m in count) printf "%6d  %s  %s\n", count[m], sample[m], m }' | sort -rn
+          echo "::error::${#findings[@]} input(s) kept for $TARGET; see the summary above and the uploaded artifact"
+          exit 1
+
+  # A failed scheduled run opens an issue, or comments on the one already open.
+  report-failure:
+    name: Report failure
+    needs: [fuzz]
+    if: ${{ failure() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Fuzz failed"
+          line="- [run $GITHUB_RUN_ID]($RUN_URL) on \`${GITHUB_SHA:0:7}\`"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            | jq -r --arg title "$title" '[.[] | select(.title == $title)][0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$line"
+          else
+            gh issue create --title "$title" --body "The nightly fuzz run failed. Each failed run until this issue is closed is listed here.
+
+          $line"
+          fi

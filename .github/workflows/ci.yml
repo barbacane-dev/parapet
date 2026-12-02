@@ -69,6 +69,20 @@ jobs:
           path: lcov.info
           retention-days: 7
 
+  # The fuzz crate is its own workspace with its own committed lockfile, built
+  # as committed. Running the targets is the Fuzz workflow's job.
+  fuzz-build:
+    name: Fuzz targets build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo build --locked --bins
+        working-directory: fuzz
+
   conformance-compile:
     name: CRS @rx compile coverage
     runs-on: ubuntu-latest
