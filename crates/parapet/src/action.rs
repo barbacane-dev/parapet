@@ -486,6 +486,48 @@ mod tests {
     }
 
     #[test]
+    fn every_transformation_name_parses_case_insensitively() {
+        use Transformation::*;
+        for (name, expected) in [
+            ("none", None),
+            ("base64Decode", Base64Decode),
+            ("cmdLine", CmdLine),
+            ("compressWhitespace", CompressWhitespace),
+            ("cssDecode", CssDecode),
+            ("escapeSeqDecode", EscapeSeqDecode),
+            ("hexEncode", HexEncode),
+            ("htmlEntityDecode", HtmlEntityDecode),
+            ("jsDecode", JsDecode),
+            ("length", Length),
+            ("lowercase", Lowercase),
+            ("normalizePath", NormalizePath),
+            ("normalizePathWin", NormalizePathWin),
+            ("normalisePathWin", NormalizePathWin),
+            ("removeCommentsChar", RemoveCommentsChar),
+            ("removeNulls", RemoveNulls),
+            ("removeWhitespace", RemoveWhitespace),
+            ("replaceComments", ReplaceComments),
+            ("sha1", Sha1),
+            ("urlDecodeUni", UrlDecodeUni),
+            ("utf8toUnicode", Utf8ToUnicode),
+        ] {
+            assert_eq!(Transformation::parse(name), Some(expected), "{name}");
+            assert_eq!(
+                Transformation::parse(&name.to_ascii_uppercase()),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_severity_is_rejected() {
+        let err = Action::parse("severity:SEVERE").unwrap_err();
+        assert!(matches!(err, ActionError::BadArgument { .. }));
+        assert!(err.to_string().contains("unknown severity"));
+    }
+
+    #[test]
     fn ctl_target_forms_parse() {
         assert_eq!(
             Action::parse("ctl:ruleRemoveTargetById=942100;ARGS:foo").unwrap(),
