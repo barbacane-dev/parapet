@@ -41,6 +41,11 @@ pub struct RuleMatch {
     pub matched_name: String,
 }
 
+/// The most arguments a request may hold: query arguments, and the values its
+/// body yields (form fields, JSON leaves, XML text and attributes). ModSecurity's
+/// `SecArgumentsLimit` default.
+pub const MAX_ARGUMENTS: usize = 1000;
+
 /// An in-flight transaction.
 pub struct Transaction<'r> {
     rules: &'r RuleSet,
@@ -247,6 +252,22 @@ impl<'r> Transaction<'r> {
             // No recognised processor. The raw bytes are only exposed if a rule
             // asked for them, which is what CRS rule 901340 does.
             _ => {}
+        }
+
+        // Inspection costs every rule once per value, so the values a body
+        // yields are bounded, as ModSecurity's SecArgumentsLimit bounds them;
+        // a body past the bound is an error rather than inspected in part.
+        let room = MAX_ARGUMENTS.saturating_sub(self.vars.args_get.len());
+        let yielded = self.vars.args_post.len()
+            + self.vars.xml_elements.len()
+            + self.vars.xml_attributes.len();
+        if yielded > room {
+            self.vars.args_post.truncate(room);
+            self.vars.xml_elements.truncate(room);
+            self.vars.xml_attributes.truncate(room);
+            self.body_error.get_or_insert(BodyError::Malformed(format!(
+                "the request holds more than {MAX_ARGUMENTS} arguments"
+            )));
         }
 
         if self.force_request_body_variable && self.vars.request_body.is_empty() {
@@ -900,6 +921,45 @@ SecRule ARGS "@rx attack" "id:1,phase:1,deny,chain"
         let mut tx = Transaction::new(&rs, EngineMode::Blocking);
         tx.process_uri("POST", "/?q=attack", "HTTP/1.1");
         assert!(matches!(tx.process_request_headers(), Verdict::Deny { .. }));
+    }
+
+    #[test]
+    fn a_body_with_more_arguments_than_the_limit_is_an_error() {
+        let rs = rules(r#"SecRule ARGS "@rx attack" "id:1,phase:2,deny""#);
+        let body_of = |n: usize| {
+            (0..n)
+                .map(|i| format!("a{i}=1"))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        let with_body = |body: &str, content_type: &str| {
+            let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+            tx.process_uri("POST", "/?q=1", "HTTP/1.1");
+            tx.set_request_body(body.as_bytes(), Some(content_type));
+            tx
+        };
+        let at = with_body(
+            &body_of(MAX_ARGUMENTS - 1),
+            "application/x-www-form-urlencoded",
+        );
+        assert!(at.body_error().is_none());
+        let over = with_body(&body_of(MAX_ARGUMENTS), "application/x-www-form-urlencoded");
+        assert!(matches!(over.body_error(), Some(BodyError::Malformed(_))));
+        assert_eq!(
+            over.vars.args_post.len() + over.vars.args_get.len(),
+            MAX_ARGUMENTS
+        );
+        let json = format!(
+            "{{{}}}",
+            (0..2 * MAX_ARGUMENTS)
+                .map(|i| format!("\"k{i}\":1"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(matches!(
+            with_body(&json, "application/json").body_error(),
+            Some(BodyError::Malformed(_))
+        ));
     }
 
     #[test]
