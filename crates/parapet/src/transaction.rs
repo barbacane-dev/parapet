@@ -377,7 +377,10 @@ impl<'r> Transaction<'r> {
             }
 
             self.record_match(rule);
-            self.apply_setvars(&rule.setvars);
+            // A chain starter's setvars ran when the starter matched.
+            if rule.chain.is_empty() {
+                self.apply_setvars(&rule.setvars);
+            }
             self.apply_ctl(rule);
 
             if let Some(marker) = &rule.skip_after {
@@ -494,6 +497,13 @@ impl<'r> Transaction<'r> {
         self.vars.matched_var_name = hit.name.clone().into_bytes();
         self.vars.matched_vars.push(hit.name, hit.value);
 
+        // As in ModSecurity, each rule of a chain runs its setvars when it
+        // matches, so a link can read what the starter set (CRS 920420, 920440
+        // and 920480 set a TX variable in the starter and test it in the link).
+        // They stay set when a later link does not match.
+        if !rule.chain.is_empty() {
+            self.apply_setvars(&rule.setvars);
+        }
         for link in &rule.chain {
             if !self.evaluate_link(link) {
                 return false;
@@ -890,6 +900,33 @@ SecRule ARGS "@rx attack" "id:1,phase:1,deny,chain"
         let mut tx = Transaction::new(&rs, EngineMode::Blocking);
         tx.process_uri("POST", "/?q=attack", "HTTP/1.1");
         assert!(matches!(tx.process_request_headers(), Verdict::Deny { .. }));
+    }
+
+    #[test]
+    fn a_link_reads_what_the_chain_starter_set() {
+        // The shape of CRS 920480: the starter captures the charset into a TX
+        // variable, and the link tests that variable.
+        let rs = rules(
+            r#"
+SecAction "id:1,phase:1,pass,nolog,setvar:'tx.allowed_charsets=|utf-8|'"
+SecRule REQUEST_HEADERS:Content-Type "@rx charset\s*=\s*([^;\s]+)" "id:2,phase:1,deny,capture,setvar:'tx.charset=|%{tx.1}|',chain"
+    SecRule TX:charset "!@within %{tx.allowed_charsets}" "t:lowercase"
+"#,
+        );
+        let with_type = |content_type: &str| {
+            let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+            tx.process_uri("POST", "/", "HTTP/1.1");
+            tx.add_request_header("Content-Type", content_type);
+            tx.process_request_headers()
+        };
+        assert!(matches!(
+            with_type("application/x-www-form-urlencoded; charset=ibm037"),
+            Verdict::Deny { rule_id: 2, .. }
+        ));
+        assert_eq!(
+            with_type("application/x-www-form-urlencoded; charset=utf-8"),
+            Verdict::Allow
+        );
     }
 
     #[test]
