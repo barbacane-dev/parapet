@@ -57,7 +57,12 @@ pub fn boundary_of(content_type: &str) -> Option<String> {
 /// not be reported as clean.
 pub fn parse(body: &[u8], boundary: &str) -> Result<Multipart, String> {
     let delimiter = format!("--{boundary}");
-    let positions = find_all(body, delimiter.as_bytes());
+    // A delimiter starts a line (RFC 2046 5.1.1): the same bytes inside a
+    // value are data, as applications read them.
+    let positions: Vec<usize> = find_all(body, delimiter.as_bytes())
+        .into_iter()
+        .filter(|&at| at == 0 || body[at - 1] == b'\n')
+        .collect();
     if positions.is_empty() {
         return Err("no boundary found in multipart body".to_string());
     }
@@ -82,7 +87,7 @@ pub fn parse(body: &[u8], boundary: &str) -> Result<Multipart, String> {
             continue;
         }
         out.parts
-            .push(parse_part(&body[content_start..content_end]));
+            .push(parse_part(&body[content_start..content_end])?);
     }
 
     if out.parts.is_empty() {
@@ -91,19 +96,25 @@ pub fn parse(body: &[u8], boundary: &str) -> Result<Multipart, String> {
     Ok(out)
 }
 
-fn parse_part(raw: &[u8]) -> Part {
+fn parse_part(raw: &[u8]) -> Result<Part, String> {
     let mut part = Part::default();
 
-    // Headers end at the first blank line. A part with no blank line has no
-    // body, which is malformed but still worth reporting.
-    let split = find(raw, b"\r\n\r\n")
-        .map(|i| (i, i + 4))
-        .or_else(|| find(raw, b"\n\n").map(|i| (i, i + 2)));
+    // Headers end at the first blank line, written CRLF CRLF or LF LF,
+    // whichever comes first. A part with no blank line has no body, which is
+    // malformed but still worth reporting.
+    let split = [
+        find(raw, b"\r\n\r\n").map(|i| (i, i + 4)),
+        find(raw, b"\n\n").map(|i| (i, i + 2)),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|(header_end, _)| *header_end);
     let (header_end, body_start) = match split {
         Some(pair) => pair,
         None => (raw.len(), raw.len()),
     };
 
+    let mut seen_disposition = false;
     for line in split_lines(&raw[..header_end]) {
         if line.is_empty() {
             continue;
@@ -120,6 +131,12 @@ fn parse_part(raw: &[u8]) -> Part {
         part.header_lines.push((name.clone(), line.to_vec()));
 
         if name.eq_ignore_ascii_case("content-disposition") {
+            // Applications disagree on which of two names a part, so neither
+            // may be chosen for them.
+            if seen_disposition {
+                return Err("a part has more than one Content-Disposition".to_string());
+            }
+            seen_disposition = true;
             let value = String::from_utf8_lossy(line);
             part.name = parameter_of(&value, "name");
             part.filename = parameter_of(&value, "filename");
@@ -127,7 +144,7 @@ fn parse_part(raw: &[u8]) -> Part {
     }
 
     part.content = raw[body_start..].to_vec();
-    part
+    Ok(part)
 }
 
 /// Extract a `key="value"` parameter from a header line.
@@ -244,6 +261,45 @@ mod tests {
         );
         assert_eq!(boundary_of("multipart/form-data"), None);
         assert_eq!(boundary_of("multipart/form-data; boundary="), None);
+    }
+
+    #[test]
+    fn a_delimiter_inside_a_value_is_data() {
+        let raw = body(&format!(
+            "--{B}\nContent-Disposition: form-data; name=\"a\"\n\nx--{B}--\n--{B}\nContent-Disposition: form-data; name=\"q\"\n\npayload\n--{B}--\n"
+        ));
+        let m = parse(&raw, B).unwrap();
+        let fields: Vec<(Option<&str>, &[u8])> = m
+            .parts
+            .iter()
+            .map(|p| (p.name.as_deref(), p.content.as_slice()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                (Some("a"), format!("x--{B}--").as_bytes()),
+                (Some("q"), &b"payload"[..])
+            ]
+        );
+    }
+
+    #[test]
+    fn headers_end_at_the_first_blank_line() {
+        let raw = format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"q\"\n\npayload\r\n\r\nx\r\n--{B}--\r\n"
+        )
+        .into_bytes();
+        let m = parse(&raw, B).unwrap();
+        assert_eq!(m.parts[0].name.as_deref(), Some("q"));
+        assert!(m.parts[0].content.starts_with(b"payload"));
+    }
+
+    #[test]
+    fn a_part_with_two_dispositions_is_malformed() {
+        let raw = body(&format!(
+            "--{B}\nContent-Disposition: form-data; name=\"q\"\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\n\npayload\n--{B}--\n"
+        ));
+        assert!(parse(&raw, B).is_err());
     }
 
     #[test]
