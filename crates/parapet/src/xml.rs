@@ -77,6 +77,12 @@ pub fn parse(body: &[u8]) -> Result<XmlValues, String> {
                     values.elements.push((name, text));
                 }
             }
+            // A DTD declares entities an application expands and this parser
+            // does not, so a body with one cannot be inspected as the
+            // application reads it.
+            Ok(Event::DocType(_)) => {
+                return Err("a document type declaration is not inspected".to_string());
+            }
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(e) => return Err(format!("malformed XML: {e}")),
@@ -196,6 +202,13 @@ mod tests {
     fn empty_text_and_cdata_are_skipped() {
         let v = parse(b"<a></a><b><![CDATA[]]></b>").unwrap();
         assert!(texts(&v).is_empty());
+    }
+
+    #[test]
+    fn a_document_type_declaration_is_refused() {
+        assert!(parse(br#"<!DOCTYPE r [<!ENTITY e "UNION SELECT">]><r>1' &e;</r>"#).is_err());
+        assert!(parse(br#"<!DOCTYPE r SYSTEM "r.dtd"><r>x</r>"#).is_err());
+        assert!(parse(b"<r>x</r>").is_ok());
     }
 
     #[test]
