@@ -41,6 +41,11 @@ pub struct RuleMatch {
     pub matched_name: String,
 }
 
+/// The most arguments a request may hold: query arguments, and the values its
+/// body yields (form fields, JSON leaves, XML text and attributes). ModSecurity's
+/// `SecArgumentsLimit` default.
+pub const MAX_ARGUMENTS: usize = 1000;
+
 /// An in-flight transaction.
 pub struct Transaction<'r> {
     rules: &'r RuleSet,
@@ -139,7 +144,18 @@ impl<'r> Transaction<'r> {
             for (name, value) in parse_urlencoded(query.as_bytes()) {
                 self.vars.args_get.push(name, value);
             }
+            if self.vars.args_get.len() > MAX_ARGUMENTS {
+                self.vars.args_get.truncate(MAX_ARGUMENTS);
+                self.exceed_argument_limit();
+            }
         }
+    }
+
+    /// Record that the request holds more arguments than [`MAX_ARGUMENTS`].
+    fn exceed_argument_limit(&mut self) {
+        self.body_error.get_or_insert(BodyError::Malformed(format!(
+            "the request holds more than {MAX_ARGUMENTS} arguments"
+        )));
     }
 
     /// Add a request header. Call before [`Self::process_request_headers`].
@@ -247,6 +263,24 @@ impl<'r> Transaction<'r> {
             // No recognised processor. The raw bytes are only exposed if a rule
             // asked for them, which is what CRS rule 901340 does.
             _ => {}
+        }
+
+        // Inspection costs every rule once per value, so the values a body
+        // yields are bounded, as ModSecurity's SecArgumentsLimit bounds them;
+        // a body past the bound is an error rather than inspected in part.
+        let mut room = MAX_ARGUMENTS.saturating_sub(self.vars.args_get.len());
+        let mut exceeded = false;
+        for values in [
+            &mut self.vars.args_post,
+            &mut self.vars.xml_elements,
+            &mut self.vars.xml_attributes,
+        ] {
+            exceeded |= values.len() > room;
+            values.truncate(room);
+            room -= values.len();
+        }
+        if exceeded {
+            self.exceed_argument_limit();
         }
 
         if self.force_request_body_variable && self.vars.request_body.is_empty() {
@@ -377,7 +411,10 @@ impl<'r> Transaction<'r> {
             }
 
             self.record_match(rule);
-            self.apply_setvars(&rule.setvars);
+            // A chain starter's setvars ran when the starter matched.
+            if rule.chain.is_empty() {
+                self.apply_setvars(&rule.setvars);
+            }
             self.apply_ctl(rule);
 
             if let Some(marker) = &rule.skip_after {
@@ -474,6 +511,15 @@ impl<'r> Transaction<'r> {
     fn evaluate(&mut self, rule: &CompiledRule) -> bool {
         // A rule with no operator (SecAction) always matches.
         let Some(operator) = &rule.operator else {
+            // A SecAction matches; when it starts a chain, its links decide.
+            if !rule.chain.is_empty() {
+                self.apply_setvars(&rule.setvars);
+                for link in &rule.chain {
+                    if !self.evaluate_link(link) {
+                        return false;
+                    }
+                }
+            }
             return true;
         };
 
@@ -494,6 +540,13 @@ impl<'r> Transaction<'r> {
         self.vars.matched_var_name = hit.name.clone().into_bytes();
         self.vars.matched_vars.push(hit.name, hit.value);
 
+        // As in ModSecurity, each rule of a chain runs its setvars when it
+        // matches, so a link can read what the starter set (CRS 920420, 920440
+        // and 920480 set a TX variable in the starter and test it in the link).
+        // They stay set when a later link does not match.
+        if !rule.chain.is_empty() {
+            self.apply_setvars(&rule.setvars);
+        }
         for link in &rule.chain {
             if !self.evaluate_link(link) {
                 return false;
@@ -890,6 +943,128 @@ SecRule ARGS "@rx attack" "id:1,phase:1,deny,chain"
         let mut tx = Transaction::new(&rs, EngineMode::Blocking);
         tx.process_uri("POST", "/?q=attack", "HTTP/1.1");
         assert!(matches!(tx.process_request_headers(), Verdict::Deny { .. }));
+    }
+
+    #[test]
+    fn a_body_with_more_arguments_than_the_limit_is_an_error() {
+        let rs = rules(r#"SecRule ARGS "@rx attack" "id:1,phase:2,deny""#);
+        let body_of = |n: usize| {
+            (0..n)
+                .map(|i| format!("a{i}=1"))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        let with_body = |body: &str, content_type: &str| {
+            let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+            tx.process_uri("POST", "/?q=1", "HTTP/1.1");
+            tx.set_request_body(body.as_bytes(), Some(content_type));
+            tx
+        };
+        let at = with_body(
+            &body_of(MAX_ARGUMENTS - 1),
+            "application/x-www-form-urlencoded",
+        );
+        assert!(at.body_error().is_none());
+        let over = with_body(&body_of(MAX_ARGUMENTS), "application/x-www-form-urlencoded");
+        assert!(matches!(over.body_error(), Some(BodyError::Malformed(_))));
+        assert_eq!(
+            over.vars.args_post.len() + over.vars.args_get.len(),
+            MAX_ARGUMENTS
+        );
+        let json = format!(
+            "{{{}}}",
+            (0..2 * MAX_ARGUMENTS)
+                .map(|i| format!("\"k{i}\":1"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(matches!(
+            with_body(&json, "application/json").body_error(),
+            Some(BodyError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn query_arguments_count_against_the_limit() {
+        let rs = rules(r#"SecRule ARGS "@rx attack" "id:1,phase:2,deny""#);
+        let query = |n: usize| {
+            (0..n)
+                .map(|i| format!("a{i}=1"))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+        tx.process_uri("GET", &format!("/?{}", query(MAX_ARGUMENTS)), "HTTP/1.1");
+        assert!(tx.body_error().is_none());
+        let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+        tx.process_uri(
+            "GET",
+            &format!("/?{}", query(MAX_ARGUMENTS + 1)),
+            "HTTP/1.1",
+        );
+        assert!(matches!(tx.body_error(), Some(BodyError::Malformed(_))));
+        assert_eq!(tx.vars.args_get.len(), MAX_ARGUMENTS);
+    }
+
+    #[test]
+    fn a_bodys_values_share_one_budget() {
+        let rs = rules(r#"SecRule ARGS "@rx attack" "id:1,phase:2,deny""#);
+        let xml = |n: usize| format!("<r>{}</r>", r#"<e a="v">t</e>"#.repeat(n));
+        let with_body = |body: &str| {
+            let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+            tx.process_uri("POST", "/", "HTTP/1.1");
+            tx.set_request_body(body.as_bytes(), Some("application/xml"));
+            tx
+        };
+        let at = with_body(&xml(MAX_ARGUMENTS / 2));
+        assert!(at.body_error().is_none());
+        let over = with_body(&xml(MAX_ARGUMENTS * 3 / 4));
+        assert!(matches!(over.body_error(), Some(BodyError::Malformed(_))));
+        assert_eq!(
+            over.vars.xml_elements.len() + over.vars.xml_attributes.len(),
+            MAX_ARGUMENTS
+        );
+    }
+
+    #[test]
+    fn a_secaction_starting_a_chain_sets_its_variables_and_runs_its_links() {
+        let rs = rules(
+            r#"
+SecAction "id:1,phase:1,pass,nolog,setvar:'tx.x=1',chain"
+    SecRule TX:x "@eq 1" "setvar:'tx.y=1'"
+"#,
+        );
+        let mut tx = get(&rs, "/");
+        assert_eq!(tx.process_request_headers(), Verdict::Allow);
+        assert_eq!(tx.vars.tx_get("x"), Some(&b"1"[..]));
+        assert_eq!(tx.vars.tx_get("y"), Some(&b"1"[..]));
+    }
+
+    #[test]
+    fn a_link_reads_what_the_chain_starter_set() {
+        // The shape of CRS 920480: the starter captures the charset into a TX
+        // variable, and the link tests that variable.
+        let rs = rules(
+            r#"
+SecAction "id:1,phase:1,pass,nolog,setvar:'tx.allowed_charsets=|utf-8|'"
+SecRule REQUEST_HEADERS:Content-Type "@rx charset\s*=\s*([^;\s]+)" "id:2,phase:1,deny,capture,setvar:'tx.charset=|%{tx.1}|',chain"
+    SecRule TX:charset "!@within %{tx.allowed_charsets}" "t:lowercase"
+"#,
+        );
+        let with_type = |content_type: &str| {
+            let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+            tx.process_uri("POST", "/", "HTTP/1.1");
+            tx.add_request_header("Content-Type", content_type);
+            tx.process_request_headers()
+        };
+        assert!(matches!(
+            with_type("application/x-www-form-urlencoded; charset=ibm037"),
+            Verdict::Deny { rule_id: 2, .. }
+        ));
+        assert_eq!(
+            with_type("application/x-www-form-urlencoded; charset=utf-8"),
+            Verdict::Allow
+        );
     }
 
     #[test]

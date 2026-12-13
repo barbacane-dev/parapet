@@ -90,6 +90,11 @@ impl Multimap {
         self.entries.len()
     }
 
+    /// Keep the first `len` entries.
+    pub fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+    }
+
     /// Whether the map holds nothing.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

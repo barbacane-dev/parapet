@@ -4,7 +4,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 [![CRS @rx coverage](https://img.shields.io/badge/CRS%20v4.9.0%20%40rx-273%2F273-brightgreen)](crates/parapet-conformance)
 [![CRS parse coverage](https://img.shields.io/badge/CRS%20v4.9.0%20directives-697%2F697-brightgreen)](crates/parapet-conformance)
-[![CRS regression suite](https://img.shields.io/badge/CRS%20regression%20suite-94.3%25-yellowgreen)](crates/parapet-conformance)
+[![CRS regression suite](https://img.shields.io/badge/CRS%20regression%20suite-96.4%25-yellowgreen)](crates/parapet-conformance)
 
 A SecLang rule engine in pure Rust, compatible with the OWASP Core Rule Set.
 
@@ -20,7 +20,7 @@ assert!(compiled.regex.is_match("1 UNION SELECT password FROM users"));
 ```
 
 > **Status: early, but measured.** Parapet loads the full OWASP Core Rule Set
-> and passes **94.3% of the CRS regression suite** (3,635 of 3,853 stages) with
+> and passes **96.4% of the CRS regression suite** (3,716 of 3,874 stages) with
 > the configuration CRS documents for its own tests. Urlencoded, multipart, XML
 > and JSON bodies are all parsed. Two operators (`@detectSQLi`, `@detectXSS`)
 > still refuse to compile. Do not deploy this: the remaining 5.7% is where the
@@ -162,17 +162,13 @@ Parsing CRS v4.9.0 yields 660 `SecRule`, 7 `SecAction`, 29 `SecMarker` and 1
 parser that quietly stops recognising a construct fails the build rather than
 returning fewer rules.
 
-**CRS regression suite: 3,635 of 3,853 stages pass (94.3%).** The corpus is
+**CRS regression suite: 3,716 of 3,874 stages pass (96.4%).** The corpus is
 CRS's own, run in process with the configuration `tests/regression/README.md`
 documents. CI gates on a ratcheting baseline, so the number can only go up.
 
-Where the remaining 218 failures are, in order:
-
-| Cause | Stages | Note |
-|---|---|---|
-| Individual rule gaps | ~180 | a genuine long tail, nothing above 24 stages |
-| `@detectSQLi` / `@detectXSS` missing | 30 | rules 941100/941101/942100/942101 |
-| Over-matching | 6 | `942440` leads, 3 stages |
+The remaining 158 failures are a long tail of individual rules, led by 932235
+(24 stages), 932210 and 932230 (7 each), and 920450, 933160, 934120 and 953101
+(5 each).
 
 The body-format gaps are closed. What remains is per-rule semantics, which is
 slower per point than the structural work was.
