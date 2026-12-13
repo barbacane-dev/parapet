@@ -10,7 +10,7 @@ repository = "https://github.com/barbacane-dev/parapet"
 authors = ["Parapet contributors"]
 
 [workspace.dependencies]
-libinjectionrs = { package = "barbacane-libinjection", version = "0.1.1" }
+libinjectionrs = { package = "barbacane-libinjection", version = "0.1.4" }
 quick-xml = "0.42"
 regex = "1.12"
 regex-syntax = "0.8"
