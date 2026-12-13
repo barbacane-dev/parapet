@@ -144,7 +144,18 @@ impl<'r> Transaction<'r> {
             for (name, value) in parse_urlencoded(query.as_bytes()) {
                 self.vars.args_get.push(name, value);
             }
+            if self.vars.args_get.len() > MAX_ARGUMENTS {
+                self.vars.args_get.truncate(MAX_ARGUMENTS);
+                self.exceed_argument_limit();
+            }
         }
+    }
+
+    /// Record that the request holds more arguments than [`MAX_ARGUMENTS`].
+    fn exceed_argument_limit(&mut self) {
+        self.body_error.get_or_insert(BodyError::Malformed(format!(
+            "the request holds more than {MAX_ARGUMENTS} arguments"
+        )));
     }
 
     /// Add a request header. Call before [`Self::process_request_headers`].
@@ -257,17 +268,19 @@ impl<'r> Transaction<'r> {
         // Inspection costs every rule once per value, so the values a body
         // yields are bounded, as ModSecurity's SecArgumentsLimit bounds them;
         // a body past the bound is an error rather than inspected in part.
-        let room = MAX_ARGUMENTS.saturating_sub(self.vars.args_get.len());
-        let yielded = self.vars.args_post.len()
-            + self.vars.xml_elements.len()
-            + self.vars.xml_attributes.len();
-        if yielded > room {
-            self.vars.args_post.truncate(room);
-            self.vars.xml_elements.truncate(room);
-            self.vars.xml_attributes.truncate(room);
-            self.body_error.get_or_insert(BodyError::Malformed(format!(
-                "the request holds more than {MAX_ARGUMENTS} arguments"
-            )));
+        let mut room = MAX_ARGUMENTS.saturating_sub(self.vars.args_get.len());
+        let mut exceeded = false;
+        for values in [
+            &mut self.vars.args_post,
+            &mut self.vars.xml_elements,
+            &mut self.vars.xml_attributes,
+        ] {
+            exceeded |= values.len() > room;
+            values.truncate(room);
+            room -= values.len();
+        }
+        if exceeded {
+            self.exceed_argument_limit();
         }
 
         if self.force_request_body_variable && self.vars.request_body.is_empty() {
@@ -498,6 +511,15 @@ impl<'r> Transaction<'r> {
     fn evaluate(&mut self, rule: &CompiledRule) -> bool {
         // A rule with no operator (SecAction) always matches.
         let Some(operator) = &rule.operator else {
+            // A SecAction matches; when it starts a chain, its links decide.
+            if !rule.chain.is_empty() {
+                self.apply_setvars(&rule.setvars);
+                for link in &rule.chain {
+                    if !self.evaluate_link(link) {
+                        return false;
+                    }
+                }
+            }
             return true;
         };
 
@@ -960,6 +982,62 @@ SecRule ARGS "@rx attack" "id:1,phase:1,deny,chain"
             with_body(&json, "application/json").body_error(),
             Some(BodyError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn query_arguments_count_against_the_limit() {
+        let rs = rules(r#"SecRule ARGS "@rx attack" "id:1,phase:2,deny""#);
+        let query = |n: usize| {
+            (0..n)
+                .map(|i| format!("a{i}=1"))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+        tx.process_uri("GET", &format!("/?{}", query(MAX_ARGUMENTS)), "HTTP/1.1");
+        assert!(tx.body_error().is_none());
+        let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+        tx.process_uri(
+            "GET",
+            &format!("/?{}", query(MAX_ARGUMENTS + 1)),
+            "HTTP/1.1",
+        );
+        assert!(matches!(tx.body_error(), Some(BodyError::Malformed(_))));
+        assert_eq!(tx.vars.args_get.len(), MAX_ARGUMENTS);
+    }
+
+    #[test]
+    fn a_bodys_values_share_one_budget() {
+        let rs = rules(r#"SecRule ARGS "@rx attack" "id:1,phase:2,deny""#);
+        let xml = |n: usize| format!("<r>{}</r>", r#"<e a="v">t</e>"#.repeat(n));
+        let with_body = |body: &str| {
+            let mut tx = Transaction::new(&rs, EngineMode::Blocking);
+            tx.process_uri("POST", "/", "HTTP/1.1");
+            tx.set_request_body(body.as_bytes(), Some("application/xml"));
+            tx
+        };
+        let at = with_body(&xml(MAX_ARGUMENTS / 2));
+        assert!(at.body_error().is_none());
+        let over = with_body(&xml(MAX_ARGUMENTS * 3 / 4));
+        assert!(matches!(over.body_error(), Some(BodyError::Malformed(_))));
+        assert_eq!(
+            over.vars.xml_elements.len() + over.vars.xml_attributes.len(),
+            MAX_ARGUMENTS
+        );
+    }
+
+    #[test]
+    fn a_secaction_starting_a_chain_sets_its_variables_and_runs_its_links() {
+        let rs = rules(
+            r#"
+SecAction "id:1,phase:1,pass,nolog,setvar:'tx.x=1',chain"
+    SecRule TX:x "@eq 1" "setvar:'tx.y=1'"
+"#,
+        );
+        let mut tx = get(&rs, "/");
+        assert_eq!(tx.process_request_headers(), Verdict::Allow);
+        assert_eq!(tx.vars.tx_get("x"), Some(&b"1"[..]));
+        assert_eq!(tx.vars.tx_get("y"), Some(&b"1"[..]));
     }
 
     #[test]
